@@ -1,0 +1,636 @@
+diff --git a/app-common/src/test/kotlin/net/thunderbird/app/common/feature/funding/configstore/DefaultFundingConfigStoreTest.kt b/app-common/src/test/kotlin/net/thunderbird/app/common/feature/funding/configstore/DefaultFundingConfigStoreTest.kt
+index 89c341b03a..9a8541b158 100644
+--- a/app-common/src/test/kotlin/net/thunderbird/app/common/feature/funding/configstore/DefaultFundingConfigStoreTest.kt
++++ b/app-common/src/test/kotlin/net/thunderbird/app/common/feature/funding/configstore/DefaultFundingConfigStoreTest.kt
+@@ -19,20 +19,15 @@ import net.thunderbird.feature.funding.api.FundingConfigStore
+ 
+ class DefaultFundingConfigStoreTest {
+ 
+-    val defaultConfig = FundingConfig(
+-        lastFundingReminderShownActivityAmount = 0L,
+-        fundingReminderCount = 0,
+-    )
+-
+     @Test
+-    fun `config should start with default values`() = runTest {
++    fun `config should start with default values provided to the backend`() = runTest {
+         // Setup test subject and expected values
+         val backend = getDefaultTestConfigBackend()
+         val configTestSubject = createTestSubject(backend)
+ 
+         // Get and test initial value
+         val initialTestValue = configTestSubject.config.first()
+-        assertThat(initialTestValue).isEqualTo(defaultConfig)
++        assertThat(initialTestValue).isEqualTo(DEFAULT_CONFIG)
+     }
+ 
+     @Test
+@@ -41,7 +36,8 @@ class DefaultFundingConfigStoreTest {
+         val backend = getDefaultTestConfigBackend()
+         val configTestSubject = createTestSubject(backend)
+         val newConfig = FundingConfig(
+-            lastFundingReminderShownActivityAmount = 10000L,
++            reminderReferenceTimestamp = 0L,
++            lastFundingReminderShownTimestamp = 10000L,
+             fundingReminderCount = 1,
+         )
+ 
+@@ -50,15 +46,15 @@ class DefaultFundingConfigStoreTest {
+             configTestSubject.update {
+                 val oldConfig = it ?: FundingConfig.DEFAULT
+                 oldConfig.copy(
+-                    lastFundingReminderShownActivityAmount = newConfig.lastFundingReminderShownActivityAmount,
++                    lastFundingReminderShownTimestamp = newConfig.lastFundingReminderShownTimestamp,
+                     fundingReminderCount = newConfig.fundingReminderCount,
+                 )
+             }
+ 
+             // Ensure test subject has new values
+             val testConfig = configTestSubject.config.first()
+-            assertThat(testConfig.lastFundingReminderShownActivityAmount)
+-                .isEqualTo(newConfig.lastFundingReminderShownActivityAmount)
++            assertThat(testConfig.lastFundingReminderShownTimestamp)
++                .isEqualTo(newConfig.lastFundingReminderShownTimestamp)
+             assertThat(testConfig.fundingReminderCount).isEqualTo(newConfig.fundingReminderCount)
+         }
+     }
+@@ -71,13 +67,21 @@ class DefaultFundingConfigStoreTest {
+ 
+     private fun getDefaultTestConfigBackend() = TestConfigBackend(
+         initialConfig = Config().apply {
+-            this[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN_ACTIVITY_AMOUNT] = 0L
+-            this[FundingConfigKeys.FUNDING_REMINDER_COUNT] = 0
++            this[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP] = DEFAULT_CONFIG.reminderReferenceTimestamp ?: 0L
++            this[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN] = DEFAULT_CONFIG.lastFundingReminderShownTimestamp ?: 0L
++            this[FundingConfigKeys.FUNDING_REMINDER_COUNT] = DEFAULT_CONFIG.fundingReminderCount ?: 0
+         },
+     )
+ 
+     private companion object {
+         val CONFIG_ID = ConfigId(backend = "test", feature = "fundingconfig")
++
++        // The default config uses null values as a placeholder to load data. This is the loaded data
++        val DEFAULT_CONFIG = FundingConfig(
++            reminderReferenceTimestamp = 0L,
++            lastFundingReminderShownTimestamp = 0L,
++            fundingReminderCount = 0,
++        )
+     }
+ }
+ 
+diff --git a/app-common/src/test/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigMigrationTest.kt b/app-common/src/test/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigMigrationTest.kt
+new file mode 100644
+index 0000000000..63e42d9e25
+--- /dev/null
++++ b/app-common/src/test/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigMigrationTest.kt
+@@ -0,0 +1,139 @@
++package net.thunderbird.app.common.feature.funding.configstore
++
++import assertk.assertThat
++import assertk.assertions.isEqualTo
++import assertk.assertions.isFalse
++import assertk.assertions.isTrue
++import kotlin.test.Test
++import kotlinx.coroutines.test.runTest
++import net.thunderbird.core.configstore.Config
++import net.thunderbird.core.configstore.ConfigKey
++import net.thunderbird.core.configstore.ConfigMigrationResult
++import net.thunderbird.feature.funding.api.FundingConfigKeys
++
++class FundingConfigMigrationTest {
++
++    private val fundingConfigMigration = FundingConfigMigration()
++
++    @Test
++    fun `migrate should be NoOp when not upgrading`() = runTest {
++        val currentConfig = Config().apply {
++            this[ConfigKey.StringKey(FundingConfigKeys.FUNDING_REMINDER_COUNT.name)] = "{\"id\":\"1\"}"
++        }
++        val migrationResult = fundingConfigMigration.migrate(
++            currentVersion = 1,
++            newVersion = 1,
++            current = currentConfig,
++        )
++        assertThat(migrationResult).isEqualTo(ConfigMigrationResult.NoOp)
++    }
++
++    @Test
++    fun `migrate should be NoOp on version 1`() = runTest {
++        val current = Config()
++        val result = fundingConfigMigration.migrate(currentVersion = 0, newVersion = 1, current = current)
++
++        assertThat(result).isEqualTo(ConfigMigrationResult.NoOp)
++    }
++
++    @Test
++    fun `migrate should reset data when upgrading from 1 to 2`() = runTest {
++        val currentConfig = getVersionOneFundingShownConfig()
++        val originalConfig = currentConfig.copy() // Migration changes given config
++        val resetConfig = getDefaultFundingShownConfig()
++
++        val migrationResult = fundingConfigMigration.migrate(
++            currentVersion = 1,
++            newVersion = 2,
++            current = currentConfig,
++        ) as ConfigMigrationResult.Migrated
++
++        // Migration changed data and matches reset
++        assertThat(migrationResult.updated == originalConfig).isFalse()
++        assertThat(
++            migrationResult.updated[FundingConfigKeys.FUNDING_REMINDER_COUNT] ==
++                resetConfig[FundingConfigKeys.FUNDING_REMINDER_COUNT],
++        ).isTrue()
++        assertThat(
++            migrationResult.updated[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN] ==
++                resetConfig[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN],
++        ).isTrue()
++        assertThat(
++            migrationResult.updated[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP] ==
++                resetConfig[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP],
++        ).isTrue()
++
++        // Migration has flagged keys for ConfigBackend to remove
++        assertThat(
++            migrationResult.keysToRemove.contains(
++                FundingConfigKeys.DEPRECATED_LAST_FUNDING_REMINDER_SHOWN_ACTIVITY_AMOUNT,
++            ),
++        )
++    }
++
++    @Test
++    fun `migrate should reset data when upgrading from 1 to 2, then set new data`() = runTest {
++        val currentConfig = getVersionOneFundingShownConfig()
++        val originalConfig = currentConfig.copy() // Migration changes given config
++        val resetConfig = getDefaultFundingShownConfig()
++
++        val migrationResult = fundingConfigMigration.migrate(
++            currentVersion = 1,
++            newVersion = 2,
++            current = currentConfig,
++        ) as ConfigMigrationResult.Migrated
++
++        // Migration changed data and matches reset
++        assertThat(migrationResult.updated == originalConfig).isFalse()
++        assertThat(
++            migrationResult.updated[FundingConfigKeys.FUNDING_REMINDER_COUNT] ==
++                resetConfig[FundingConfigKeys.FUNDING_REMINDER_COUNT],
++        ).isTrue()
++        assertThat(
++            migrationResult.updated[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN] ==
++                resetConfig[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN],
++        ).isTrue()
++        assertThat(
++            migrationResult.updated[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP] ==
++                resetConfig[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP],
++        ).isTrue()
++
++        // Migration has flagged keys for ConfigBackend to remove
++        assertThat(
++            migrationResult.keysToRemove.contains(
++                FundingConfigKeys.DEPRECATED_LAST_FUNDING_REMINDER_SHOWN_ACTIVITY_AMOUNT,
++            ),
++        )
++
++        resetConfig[FundingConfigKeys.FUNDING_REMINDER_COUNT] = 2
++        resetConfig[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN] = 1000L
++        resetConfig[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP] = 10L
++        assertThat(resetConfig[FundingConfigKeys.FUNDING_REMINDER_COUNT]).isEqualTo(2)
++        assertThat(resetConfig[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN]).isEqualTo(1000L)
++        assertThat(resetConfig[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP]).isEqualTo(10L)
++    }
++
++    companion object {
++        const val REFERENCE_TIMESTAMP = 1000L
++        const val ALL_REMINDERS_SEEN_COUNT = 2
++        const val LAST_REMINDER_SEEN_TIMESTAMP = 3000L
++        const val LAST_REMINDER_SEEN_ACTIVITY_TIMESTAMP = 30L
++    }
++
++    private fun getDefaultFundingShownConfig(): Config {
++        return Config().apply {
++            this[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP] = 0L
++            this[FundingConfigKeys.FUNDING_REMINDER_COUNT] = 0
++            this[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN] = 0L
++        }
++    }
++    private fun getVersionOneFundingShownConfig(): Config {
++        return Config().apply {
++            this[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP] = REFERENCE_TIMESTAMP
++            this[FundingConfigKeys.FUNDING_REMINDER_COUNT] = ALL_REMINDERS_SEEN_COUNT
++            this[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN] = LAST_REMINDER_SEEN_TIMESTAMP
++            this[FundingConfigKeys.DEPRECATED_LAST_FUNDING_REMINDER_SHOWN_ACTIVITY_AMOUNT] =
++                LAST_REMINDER_SEEN_ACTIVITY_TIMESTAMP
++        }
++    }
++}
+diff --git a/feature/funding/googleplay/src/test/kotlin/net/thunderbird/feature/funding/googleplay/ui/reminder/FakeFundingSettings.kt b/feature/funding/googleplay/src/test/kotlin/net/thunderbird/feature/funding/googleplay/ui/reminder/FakeFundingSettings.kt
+index 8e2ce1af3a..2d69c9ba54 100644
+--- a/feature/funding/googleplay/src/test/kotlin/net/thunderbird/feature/funding/googleplay/ui/reminder/FakeFundingSettings.kt
++++ b/feature/funding/googleplay/src/test/kotlin/net/thunderbird/feature/funding/googleplay/ui/reminder/FakeFundingSettings.kt
+@@ -13,7 +13,7 @@ internal class FakeFundingSettings(
+         return reminderReferenceTimestamp
+     }
+ 
+-    override fun setReminderReferenceTimestamp(timestamp: Long) {
++    override suspend fun setReminderReferenceTimestamp(timestamp: Long) {
+         reminderReferenceTimestamp = timestamp
+     }
+ 
+@@ -21,7 +21,7 @@ internal class FakeFundingSettings(
+         return reminderShownTimestamp
+     }
+ 
+-    override fun setReminderShownTimestamp(timestamp: Long) {
++    override suspend fun setReminderShownTimestamp(timestamp: Long) {
+         reminderShownTimestamp = timestamp
+     }
+ 
+diff --git a/feature/funding/googleplay/src/test/kotlin/net/thunderbird/feature/funding/googleplay/ui/reminder/FragmentLifecycleObserverRecreateTest.kt b/feature/funding/googleplay/src/test/kotlin/net/thunderbird/feature/funding/googleplay/ui/reminder/FragmentLifecycleObserverRecreateTest.kt
+new file mode 100644
+index 0000000000..3d52924e42
+--- /dev/null
++++ b/feature/funding/googleplay/src/test/kotlin/net/thunderbird/feature/funding/googleplay/ui/reminder/FragmentLifecycleObserverRecreateTest.kt
+@@ -0,0 +1,110 @@
++package net.thunderbird.feature.funding.googleplay.ui.reminder
++
++import androidx.fragment.app.DialogFragment
++import androidx.fragment.app.Fragment
++import androidx.fragment.app.FragmentManager
++import androidx.fragment.app.testing.FragmentScenario
++import androidx.fragment.app.testing.launchFragment
++import assertk.assertThat
++import assertk.assertions.isFalse
++import assertk.assertions.isTrue
++import net.thunderbird.feature.funding.common.ui.reminder.FragmentLifecycleObserver
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++
++@RunWith(RobolectricTestRunner::class)
++class FragmentLifecycleObserverRecreateTest {
++
++    private val testSubject = FragmentLifecycleObserver(TARGET_FRAGMENT_TAG)
++
++    @Test
++    fun `should show when target fragment is removed`() {
++        // Arrange
++        val scenario = launchHostedFragment()
++        var dialogShown = false
++        scenario.onFragment { host ->
++            val fragmentManager = host.parentFragmentManager
++            testSubject.register(fragmentManager) {
++                dialogShown = true
++                DialogFragment().show(fragmentManager, null)
++            }
++        }
++
++        // Act
++        scenario.onFragment { host ->
++            val fragmentManager = host.parentFragmentManager
++            fragmentManager.beginTransaction()
++                .remove(fragmentManager.requireTarget())
++                .commitNow()
++        }
++
++        // Assert
++        assertThat(dialogShown).isTrue()
++    }
++
++    @Test
++    fun `should not show when fragment with different tag detaches`() {
++        // Arrange
++        val otherFragmentTag = "SOME_OTHER_FRAGMENT"
++        val scenario = launchHostedFragment(tag = otherFragmentTag)
++        var dialogShown = false
++        scenario.onFragment { host ->
++            val fragmentManager = host.parentFragmentManager
++            testSubject.register(fragmentManager) {
++                dialogShown = true
++                DialogFragment().show(fragmentManager, null)
++            }
++        }
++
++        // Act
++        scenario.onFragment { host ->
++            val fragmentManager = host.parentFragmentManager
++            fragmentManager.beginTransaction()
++                .remove(fragmentManager.requireTarget(tag = otherFragmentTag))
++                .commitNow()
++        }
++
++        // Assert
++        assertThat(dialogShown).isFalse()
++    }
++
++    /**
++     * Issue 11867 resulted when the appeal dialog was triggered on configuration change,
++     * which crashed as it occurred after the fragment manager had stopped.
++     */
++    @Test
++    fun `should not show when activity is recreated`() {
++        val scenario = launchHostedFragment()
++        var dialogShown = false
++        scenario.onFragment { host ->
++            val fragmentManager = host.parentFragmentManager
++            testSubject.register(fragmentManager) {
++                dialogShown = true
++                DialogFragment().show(fragmentManager, null)
++            }
++        }
++
++        scenario.recreate()
++
++        assertThat(dialogShown).isFalse()
++    }
++
++    private fun launchHostedFragment(tag: String = TARGET_FRAGMENT_TAG): FragmentScenario<Fragment> {
++        val scenario = launchFragment<Fragment>()
++        scenario.onFragment { host ->
++            host.parentFragmentManager.beginTransaction()
++                .add(Fragment(), tag)
++                .commitNow()
++        }
++        return scenario
++    }
++
++    private fun FragmentManager.requireTarget(tag: String = TARGET_FRAGMENT_TAG): Fragment = requireNotNull(
++        findFragmentByTag(tag),
++    )
++
++    private companion object {
++        const val TARGET_FRAGMENT_TAG = "MessageViewContainerFragment"
++    }
++}
+diff --git a/feature/funding/googleplay/src/test/kotlin/net/thunderbird/feature/funding/googleplay/ui/reminder/FundingReminderTest.kt b/feature/funding/googleplay/src/test/kotlin/net/thunderbird/feature/funding/googleplay/ui/reminder/FundingReminderTest.kt
+index d416a6fd1b..336d09cea2 100644
+--- a/feature/funding/googleplay/src/test/kotlin/net/thunderbird/feature/funding/googleplay/ui/reminder/FundingReminderTest.kt
++++ b/feature/funding/googleplay/src/test/kotlin/net/thunderbird/feature/funding/googleplay/ui/reminder/FundingReminderTest.kt
+@@ -43,9 +43,7 @@ class FundingReminderTest {
+ 
+     @Test
+     fun `should set reference timestamp when not set`() {
+-        val activity = createTestActivity(
+-            installTime = REMINDER_REFERENCE_TIMESTAMP,
+-        )
++        val activity = createTestActivity()
+         val activityProvider = FakeActivityProvider(activity)
+         val settings = FakeFundingSettings(reminderReferenceTimestamp = REMINDER_REFERENCE_TIMESTAMP_UNSET)
+         val fragmentObserver = FakeFragmentLifecycleObserver()
+@@ -54,6 +52,7 @@ class FundingReminderTest {
+             settings = settings,
+             fragmentObserver = fragmentObserver,
+             scope = CoroutineScope(mainDispatcher.testDispatcher),
++            clock = TestClock(Instant.fromEpochMilliseconds(REMINDER_REFERENCE_TIMESTAMP)),
+         )
+ 
+         testSubject.registerReminder { }
+@@ -64,9 +63,7 @@ class FundingReminderTest {
+ 
+     @Test
+     fun `should not set reference timestamp when already set`() {
+-        val activity = createTestActivity(
+-            installTime = 2000L,
+-        )
++        val activity = createTestActivity()
+         val activityProvider = FakeActivityProvider(activity)
+         val settings = FakeFundingSettings(reminderReferenceTimestamp = REMINDER_REFERENCE_TIMESTAMP)
+         val fragmentObserver = FakeFragmentLifecycleObserver()
+@@ -75,6 +72,7 @@ class FundingReminderTest {
+             settings = settings,
+             fragmentObserver = fragmentObserver,
+             scope = CoroutineScope(mainDispatcher.testDispatcher),
++            clock = TestClock(Instant.fromEpochMilliseconds(REMINDER_REFERENCE_TIMESTAMP)),
+         )
+ 
+         testSubject.registerReminder { }
+@@ -90,6 +88,7 @@ class FundingReminderTest {
+         val settings = FakeFundingSettings(
+             reminderReferenceTimestamp = REMINDER_REFERENCE_TIMESTAMP,
+             reminderShownTimestamp = REMINDER_SHOWN_TIMESTAMP,
++            fundingReminderCount = REMINDER_COUNTER_MAX,
+         )
+         val fragmentObserver = FakeFragmentLifecycleObserver()
+         val testSubject = createTestSubject(
+@@ -124,7 +123,7 @@ class FundingReminderTest {
+             activityProvider = activityProvider,
+             settings = settings,
+             fragmentObserver = fragmentObserver,
+-            dialog = { dialogShown = true },
++            dialog = { _, _, _ -> dialogShown = true },
+             clock = TestClock(Instant.fromEpochMilliseconds(currentTime)),
+             scope = CoroutineScope(mainDispatcher.testDispatcher),
+         )
+@@ -152,7 +151,7 @@ class FundingReminderTest {
+             activityProvider = activityProvider,
+             settings = settings,
+             fragmentObserver = fragmentObserver,
+-            dialog = { dialogShown = true },
++            dialog = { _, _, _ -> dialogShown = true },
+             clock = TestClock(Instant.fromEpochMilliseconds(currentTime)),
+             scope = CoroutineScope(mainDispatcher.testDispatcher),
+         )
+@@ -185,7 +184,7 @@ class FundingReminderTest {
+             activityProvider = activityProvider,
+             settings = settings,
+             fragmentObserver = fragmentObserver,
+-            dialog = { dialogShown = true },
++            dialog = { _, _, _ -> dialogShown = true },
+             clock = TestClock(Instant.fromEpochMilliseconds(currentTime)),
+             scope = CoroutineScope(mainDispatcher.testDispatcher),
+         )
+@@ -216,7 +215,7 @@ class FundingReminderTest {
+             activityProvider = activityProvider,
+             settings = settings,
+             fragmentObserver = fragmentObserver,
+-            dialog = { dialogShown = true },
++            dialog = { _, _, _ -> dialogShown = true },
+             clock = TestClock(Instant.fromEpochMilliseconds(currentTime)),
+             scope = CoroutineScope(mainDispatcher.testDispatcher),
+         )
+@@ -240,14 +239,14 @@ class FundingReminderTest {
+             reminderShownTimestamp = REMINDER_SHOWN_TIMESTAMP,
+             fundingReminderCount = REMINDER_COUNTER_FIRST_SHOWN,
+         )
+-        val currentTime = REMINDER_REFERENCE_TIMESTAMP + (FUNDING_REMINDER_DELAY_MILLIS * 2)
++        val currentTime = REMINDER_SHOWN_TIMESTAMP + (FUNDING_REMINDER_DELAY_MILLIS * 2)
+         val fragmentObserver = FakeFragmentLifecycleObserver()
+         var dialogShown = false
+         val testSubject = createTestSubject(
+             activityProvider = activityProvider,
+             settings = settings,
+             fragmentObserver = fragmentObserver,
+-            dialog = { dialogShown = true },
++            dialog = { _, _, _ -> dialogShown = true },
+             clock = TestClock(Instant.fromEpochMilliseconds(currentTime)),
+             scope = CoroutineScope(mainDispatcher.testDispatcher),
+         )
+@@ -261,11 +260,68 @@ class FundingReminderTest {
+         assertThat(settings.getReminderShownTimestamp()).isEqualTo(currentTime)
+     }
+ 
++    @Test
++    fun `third reminder shows and increments timestamp and counter after second and after set time`() {
++        val activity = createTestActivity()
++        val activityProvider = FakeActivityProvider(activity)
++        val settings = FakeFundingSettings(
++            reminderReferenceTimestamp = REMINDER_REFERENCE_TIMESTAMP,
++            reminderShownTimestamp = REMINDER_SHOWN_TIMESTAMP,
++            fundingReminderCount = REMINDER_COUNTER_SECOND_SHOWN,
++        )
++        val currentTime = REMINDER_SHOWN_TIMESTAMP + (FUNDING_REMINDER_DELAY_MILLIS * 3)
++        val fragmentObserver = FakeFragmentLifecycleObserver()
++        var dialogShown = false
++        val testSubject = createTestSubject(
++            activityProvider = activityProvider,
++            settings = settings,
++            fragmentObserver = fragmentObserver,
++            dialog = { _, _, _ -> dialogShown = true },
++            clock = TestClock(Instant.fromEpochMilliseconds(currentTime)),
++            scope = CoroutineScope(mainDispatcher.testDispatcher),
++        )
++
++        // Test the reminder functionality
++        testSubject.registerReminder { }
++
++        assertThat(dialogShown).isEqualTo(true)
++        assertThat(fragmentObserver.isRegistered).isTrue()
++        assertThat(settings.getReminderShownCount()).isEqualTo(REMINDER_COUNTER_THIRD_SHOWN)
++        assertThat(settings.getReminderShownTimestamp()).isEqualTo(currentTime)
++    }
++
++    @Test
++    fun `fourth reminder is not shown shows and increments timestamp and counter after second and after set time`() {
++        val activity = createTestActivity()
++        val activityProvider = FakeActivityProvider(activity)
++        val settings = FakeFundingSettings(
++            reminderReferenceTimestamp = REMINDER_REFERENCE_TIMESTAMP,
++            reminderShownTimestamp = REMINDER_SHOWN_TIMESTAMP,
++            fundingReminderCount = REMINDER_COUNTER_THIRD_SHOWN,
++        )
++        val currentTime = REMINDER_SHOWN_TIMESTAMP + (FUNDING_REMINDER_DELAY_MILLIS * 4)
++        val fragmentObserver = FakeFragmentLifecycleObserver()
++        var dialogShown = false
++        val testSubject = createTestSubject(
++            activityProvider = activityProvider,
++            settings = settings,
++            fragmentObserver = fragmentObserver,
++            dialog = { _, _, _ -> dialogShown = true },
++            clock = TestClock(Instant.fromEpochMilliseconds(currentTime)),
++            scope = CoroutineScope(mainDispatcher.testDispatcher),
++        )
++
++        // Test the reminder functionality
++        testSubject.registerReminder { }
++
++        assertThat(fragmentObserver.isRegistered).isFalse()
++    }
++
+     private fun createTestSubject(
+         activityProvider: ActivityProvider,
+         settings: FundingSettings,
+         fragmentObserver: FundingReminderContract.FragmentLifecycleObserver,
+-        dialog: Dialog = Dialog { },
++        dialog: Dialog = Dialog { fragmentManager, headerRes, bodyRes -> },
+         clock: TestClock = TestClock(Instant.fromEpochMilliseconds(0)),
+         scope: CoroutineScope,
+     ): FundingReminder {
+@@ -280,8 +336,7 @@ class FundingReminderTest {
+     }
+ 
+     private fun createTestActivity(
+-        installTime: Long = INSTALL_TIME,
+-        packageManager: PackageManager = createPackageManager(installTime),
++        packageManager: PackageManager = createPackageManager(),
+         testLifecycleOwner: LifecycleOwner = TestLifecycleOwner(),
+     ): AppCompatActivity {
+         val activity = mock<AppCompatActivity>()
+@@ -292,25 +347,14 @@ class FundingReminderTest {
+         return activity
+     }
+ 
+-    private fun createPackageManager(
+-        installTime: Long,
+-        packageInfo: PackageInfo = createPackageInfo(installTime),
+-    ): PackageManager {
++    private fun createPackageManager(): PackageManager {
+         val packageManager = mock<PackageManager>()
+-        whenever(packageManager.getPackageInfo(PACKAGE_NAME, 0)).thenReturn(packageInfo)
++        whenever(packageManager.getPackageInfo(PACKAGE_NAME, 0)).thenReturn(PackageInfo())
+         return packageManager
+     }
+ 
+-    private fun createPackageInfo(
+-        installTime: Long,
+-    ): PackageInfo = PackageInfo().apply {
+-        firstInstallTime = installTime
+-    }
+-
+     private companion object {
+         const val PACKAGE_NAME = "test.package.name"
+-
+-        const val INSTALL_TIME = 1000L
+         const val REMINDER_REFERENCE_TIMESTAMP_UNSET = 0L
+         const val REMINDER_REFERENCE_TIMESTAMP = 1000L
+         const val REMINDER_SHOWN_TIMESTAMP_UNSET = 0L
+@@ -321,7 +365,8 @@ class FundingReminderTest {
+         const val REMINDER_COUNTER_UNSET = 0
+         const val REMINDER_COUNTER_FIRST_SHOWN = 1
+         const val REMINDER_COUNTER_SECOND_SHOWN = 2
+-        const val REMINDER_COUNTER_MAX = REMINDER_COUNTER_SECOND_SHOWN
++        const val REMINDER_COUNTER_THIRD_SHOWN = 3
++        const val REMINDER_COUNTER_MAX = REMINDER_COUNTER_THIRD_SHOWN
+ 
+         const val FUNDING_REMINDER_DELAY_MILLIS = 3 * 24 * 60 * 60 * 1000L
+     }
+diff --git a/legacy/storage/src/test/java/com/fsck/k9/preferences/migration/StorageMigrationTo32Test.kt b/legacy/storage/src/test/java/com/fsck/k9/preferences/migration/StorageMigrationTo32Test.kt
+new file mode 100644
+index 0000000000..d2df7545d6
+--- /dev/null
++++ b/legacy/storage/src/test/java/com/fsck/k9/preferences/migration/StorageMigrationTo32Test.kt
+@@ -0,0 +1,46 @@
++package com.fsck.k9.preferences.migration
++
++import assertk.assertThat
++import assertk.assertions.doesNotContainKey
++import assertk.assertions.isEmpty
++import assertk.assertions.isNotEmpty
++import assertk.assertions.key
++import com.fsck.k9.preferences.createPreferencesDatabase
++import kotlin.test.Test
++import net.thunderbird.components.core.logging.testing.TestLogger
++import org.junit.After
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++
++@RunWith(RobolectricTestRunner::class)
++class StorageMigrationTo32Test {
++
++    private val logger = TestLogger()
++    private val database = createPreferencesDatabase()
++    private val migrationHelper = DefaultStorageMigrationHelper(logger)
++    private val migration = StorageMigrationTo32(db = database, migrationsHelper = migrationHelper)
++
++    @After
++    fun tearDown() {
++        database.close()
++    }
++
++    @Test
++    fun `should reset old donation appeal values`() {
++        migrationHelper.insertValue(database, "fundingReminderReferenceTimestamp", "1000")
++        migrationHelper.insertValue(database, "fundingReminderShownTimestamp", "1000")
++        migrationHelper.insertValue(database, "fundingActivityCounterInMillis", "1000")
++
++        assertThat(migrationHelper.readAllValues(database)).isNotEmpty()
++
++        migration.migrateK9FundingRemoval()
++
++        val allValues = migrationHelper.readAllValues(database)
++
++        assertThat(allValues).isEmpty()
++        assertThat(allValues).doesNotContainKey("fundingReminderReferenceTimestamp")
++        assertThat(allValues).doesNotContainKey("fundingReminderShownTimestamp")
++        assertThat(allValues).doesNotContainKey("fundingActivityCounterInMillis")
++    }
++
++}

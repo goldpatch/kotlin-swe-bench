@@ -1,0 +1,707 @@
+diff --git a/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/DefaultFundingConfigStore.kt b/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/DefaultFundingConfigStore.kt
+index ca0e2501fd..fd4a82cd3b 100644
+--- a/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/DefaultFundingConfigStore.kt
++++ b/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/DefaultFundingConfigStore.kt
+@@ -4,10 +4,8 @@ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.flow.SharingStarted
+ import kotlinx.coroutines.flow.StateFlow
+ import kotlinx.coroutines.flow.stateIn
+-import kotlinx.coroutines.launch
+ import net.thunderbird.core.configstore.BaseConfigStore
+ import net.thunderbird.core.configstore.ConfigId
+-import net.thunderbird.core.configstore.ConfigStore
+ import net.thunderbird.core.configstore.backend.ConfigBackendProvider
+ import net.thunderbird.feature.funding.api.FundingConfig
+ import net.thunderbird.feature.funding.api.FundingConfigStore
+@@ -27,15 +25,4 @@ class DefaultFundingConfigStore(
+         started = SharingStarted.Eagerly,
+         initialValue = FundingConfig.DEFAULT,
+     )
+-
+-    override suspend fun ConfigStore<FundingConfig>.safeUpdate(
+-        transform: (FundingConfig) -> FundingConfig,
+-    ) {
+-        scope.launch {
+-            super.update {
+-                val config = it ?: FundingConfig.DEFAULT
+-                transform(config)
+-            }
+-        }
+-    }
+ }
+diff --git a/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigDefinition.kt b/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigDefinition.kt
+index 1d851ce388..a1652110d1 100644
+--- a/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigDefinition.kt
++++ b/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigDefinition.kt
+@@ -9,11 +9,12 @@ import net.thunderbird.feature.funding.api.FundingConfig
+ import net.thunderbird.feature.funding.api.FundingConfigKeys
+ 
+ class FundingConfigDefinition(override val id: ConfigId) : ConfigDefinition<FundingConfig> {
+-    override val version: Int = 1
++    override val version: Int = 2
+     override val mapper: ConfigMapper<FundingConfig> = FundingConfigMapper()
+     override val defaultValue: FundingConfig = FundingConfig.DEFAULT
+     override val keys: List<ConfigKey<*>> = listOf(
+-        FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN_ACTIVITY_AMOUNT,
++        FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP,
++        FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN,
+         FundingConfigKeys.FUNDING_REMINDER_COUNT,
+     )
+     override val migration: ConfigMigration = FundingConfigMigration()
+diff --git a/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigMapper.kt b/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigMapper.kt
+index 2e30a06137..1c6efa8dfc 100644
+--- a/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigMapper.kt
++++ b/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigMapper.kt
+@@ -7,8 +7,11 @@ import net.thunderbird.feature.funding.api.FundingConfigKeys
+ 
+ class FundingConfigMapper : ConfigMapper<FundingConfig> {
+     override fun toConfig(obj: FundingConfig): Config = Config().apply {
+-        obj.lastFundingReminderShownActivityAmount?.let {
+-            this[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN_ACTIVITY_AMOUNT] = it
++        obj.reminderReferenceTimestamp?.let {
++            this[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP] = it
++        }
++        obj.lastFundingReminderShownTimestamp?.let {
++            this[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN] = it
+         }
+         obj.fundingReminderCount?.let {
+             this[FundingConfigKeys.FUNDING_REMINDER_COUNT] = it
+@@ -16,7 +19,8 @@ class FundingConfigMapper : ConfigMapper<FundingConfig> {
+     }
+ 
+     override fun fromConfig(config: Config): FundingConfig = FundingConfig(
+-        lastFundingReminderShownActivityAmount = config[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN_ACTIVITY_AMOUNT],
++        reminderReferenceTimestamp = config[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP],
++        lastFundingReminderShownTimestamp = config[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN],
+         fundingReminderCount = config[FundingConfigKeys.FUNDING_REMINDER_COUNT],
+     )
+ }
+diff --git a/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigMigration.kt b/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigMigration.kt
+index 0dfbcbb3ab..f60b2cff88 100644
+--- a/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigMigration.kt
++++ b/app-common/src/main/kotlin/net/thunderbird/app/common/feature/funding/configstore/FundingConfigMigration.kt
+@@ -1,13 +1,38 @@
+ package net.thunderbird.app.common.feature.funding.configstore
+ 
+ import net.thunderbird.core.configstore.Config
++import net.thunderbird.core.configstore.ConfigKey
+ import net.thunderbird.core.configstore.ConfigMigration
+ import net.thunderbird.core.configstore.ConfigMigrationResult
++import net.thunderbird.feature.funding.api.FundingConfigKeys
+ 
+ class FundingConfigMigration : ConfigMigration {
+     override suspend fun migrate(
+         currentVersion: Int,
+         newVersion: Int,
+         current: Config,
+-    ): ConfigMigrationResult = ConfigMigrationResult.NoOp
++    ): ConfigMigrationResult {
++        // Only update if config version is updating to anything but first launch (version 1)
++        return if (currentVersion != newVersion && newVersion != 1) {
++            val keysToRemove = mutableSetOf<ConfigKey<*>>()
++            val updated = current.apply {
++                if (currentVersion <= 1 && newVersion == 2) {
++                    resetFundingConfig()
++                    keysToRemove.add(FundingConfigKeys.DEPRECATED_LAST_FUNDING_REMINDER_SHOWN_ACTIVITY_AMOUNT)
++                }
++            }
++            ConfigMigrationResult.Migrated(
++                updated = updated,
++                keysToRemove = keysToRemove,
++            )
++        } else {
++            ConfigMigrationResult.NoOp
++        }
++    }
++
++    private fun Config.resetFundingConfig() {
++        this[FundingConfigKeys.REMINDER_REFERENCE_TIMESTAMP] = 0L
++        this[FundingConfigKeys.FUNDING_REMINDER_COUNT] = 0
++        this[FundingConfigKeys.LAST_FUNDING_REMINDER_SHOWN] = 0L
++    }
+ }
+diff --git a/app-k9mail/src/main/kotlin/app/k9mail/feature/K9FundingSettings.kt b/app-k9mail/src/main/kotlin/app/k9mail/feature/K9FundingSettings.kt
+index 7ea7e6280d..6ff3065d65 100644
+--- a/app-k9mail/src/main/kotlin/app/k9mail/feature/K9FundingSettings.kt
++++ b/app-k9mail/src/main/kotlin/app/k9mail/feature/K9FundingSettings.kt
+@@ -9,11 +9,11 @@ internal class K9FundingSettings : FundingSettings {
+ 
+     override fun getReminderReferenceTimestamp(): Long = 0L
+ 
+-    override fun setReminderReferenceTimestamp(timestamp: Long) {}
++    override suspend fun setReminderReferenceTimestamp(timestamp: Long) {}
+ 
+     override fun getReminderShownTimestamp() = 0L
+ 
+-    override fun setReminderShownTimestamp(timestamp: Long) {}
++    override suspend fun setReminderShownTimestamp(timestamp: Long) {}
+ 
+     override fun getReminderShownCount(): Int = 100
+ 
+diff --git a/app-thunderbird/src/main/kotlin/net/thunderbird/android/feature/TbFundingSettings.kt b/app-thunderbird/src/main/kotlin/net/thunderbird/android/feature/TbFundingSettings.kt
+index 8554d52015..54c6b46791 100644
+--- a/app-thunderbird/src/main/kotlin/net/thunderbird/android/feature/TbFundingSettings.kt
++++ b/app-thunderbird/src/main/kotlin/net/thunderbird/android/feature/TbFundingSettings.kt
+@@ -12,18 +12,30 @@ internal class TbFundingSettings(
+ 
+     override fun isReady(): Boolean = fundingConfigStore.configStateFlow.value != FundingConfig.DEFAULT
+ 
+-    override fun getReminderReferenceTimestamp(): Long = K9.fundingReminderReferenceTimestamp
++    override fun getReminderReferenceTimestamp(): Long {
++        return fundingConfigStore.configStateFlow.value.reminderReferenceTimestamp ?: 0
++    }
+ 
+-    override fun setReminderReferenceTimestamp(timestamp: Long) {
+-        K9.fundingReminderReferenceTimestamp = timestamp
+-        K9.saveSettingsAsync()
++    override suspend fun setReminderReferenceTimestamp(timestamp: Long) {
++        fundingConfigStore.update {
++            val oldConfig = it ?: FundingConfig.DEFAULT
++            oldConfig.copy(
++                reminderReferenceTimestamp = timestamp,
++            )
++        }
+     }
+ 
+-    override fun getReminderShownTimestamp() = K9.fundingReminderShownTimestamp
++    override fun getReminderShownTimestamp(): Long {
++        return fundingConfigStore.configStateFlow.value.lastFundingReminderShownTimestamp ?: 0L
++    }
+ 
+-    override fun setReminderShownTimestamp(timestamp: Long) {
+-        K9.fundingReminderShownTimestamp = timestamp
+-        K9.saveSettingsAsync()
++    override suspend fun setReminderShownTimestamp(timestamp: Long) {
++        fundingConfigStore.update {
++            val oldConfig = it ?: FundingConfig.DEFAULT
++            oldConfig.copy(
++                lastFundingReminderShownTimestamp = timestamp,
++            )
++        }
+     }
+ 
+     override fun getReminderShownCount(): Int {
+diff --git a/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfig.kt b/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfig.kt
+index 9ed715d450..c4cc521ae2 100644
+--- a/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfig.kt
++++ b/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfig.kt
+@@ -4,12 +4,14 @@ import kotlinx.serialization.Serializable
+ 
+ @Serializable
+ data class FundingConfig(
+-    val lastFundingReminderShownActivityAmount: Long?,
++    val reminderReferenceTimestamp: Long?,
++    val lastFundingReminderShownTimestamp: Long?,
+     val fundingReminderCount: Int?,
+ ) {
+     companion object {
+         val DEFAULT = FundingConfig(
+-            lastFundingReminderShownActivityAmount = null,
++            reminderReferenceTimestamp = null,
++            lastFundingReminderShownTimestamp = null,
+             fundingReminderCount = null,
+         )
+     }
+diff --git a/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfigKeys.kt b/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfigKeys.kt
+index ea58f99876..fec7f83562 100644
+--- a/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfigKeys.kt
++++ b/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfigKeys.kt
+@@ -3,10 +3,19 @@ package net.thunderbird.feature.funding.api
+ import net.thunderbird.core.configstore.ConfigKey
+ 
+ object FundingConfigKeys {
+-    // lastFundingReminderShownActivityAmount
+-    val LAST_FUNDING_REMINDER_SHOWN_ACTIVITY_AMOUNT =
+-        ConfigKey.LongKey("last_funding_reminder_shown_activity_ammount")
++    // reminderReferenceTimestamp
++    val REMINDER_REFERENCE_TIMESTAMP = ConfigKey.LongKey("reminder_reference_timestamp")
++
++    // lastFundingReminderShownTimestamp
++    val LAST_FUNDING_REMINDER_SHOWN =
++        ConfigKey.LongKey("last_funding_reminder_shown")
+ 
+     // fundingReminderCount
+     val FUNDING_REMINDER_COUNT = ConfigKey.IntKey("funding_reminder_count")
++
++    /** DEPRECATED KEYS **/
++
++    // lastFundingReminderShownActivityAmount
++    val DEPRECATED_LAST_FUNDING_REMINDER_SHOWN_ACTIVITY_AMOUNT =
++        ConfigKey.LongKey("last_funding_reminder_shown_activity_ammount")
+ }
+diff --git a/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfigStore.kt b/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfigStore.kt
+index 8a17165315..17fbe6c8ba 100644
+--- a/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfigStore.kt
++++ b/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingConfigStore.kt
+@@ -5,5 +5,4 @@ import net.thunderbird.core.configstore.ConfigStore
+ 
+ interface FundingConfigStore : ConfigStore<FundingConfig> {
+     val configStateFlow: StateFlow<FundingConfig>
+-    suspend fun ConfigStore<FundingConfig>.safeUpdate(transform: (FundingConfig) -> FundingConfig)
+ }
+diff --git a/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingSettings.kt b/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingSettings.kt
+index 2c88a58cdc..ad91a6e864 100644
+--- a/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingSettings.kt
++++ b/feature/funding/api/src/commonMain/kotlin/net/thunderbird/feature/funding/api/FundingSettings.kt
+@@ -3,9 +3,9 @@ package net.thunderbird.feature.funding.api
+ interface FundingSettings {
+     fun isReady(): Boolean
+     fun getReminderReferenceTimestamp(): Long
+-    fun setReminderReferenceTimestamp(timestamp: Long)
++    suspend fun setReminderReferenceTimestamp(timestamp: Long)
+     fun getReminderShownTimestamp(): Long
+-    fun setReminderShownTimestamp(timestamp: Long)
++    suspend fun setReminderShownTimestamp(timestamp: Long)
+     fun getReminderShownCount(): Int
+     suspend fun setReminderShownCount(count: Int)
+     suspend fun incrementReminderShownCount()
+diff --git a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/api/FundingReminderContract.kt b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/api/FundingReminderContract.kt
+index 5b98567b62..e6edc85a30 100644
+--- a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/api/FundingReminderContract.kt
++++ b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/api/FundingReminderContract.kt
+@@ -12,7 +12,7 @@ interface FundingReminderContract {
+     }
+ 
+     fun interface Dialog {
+-        fun show(fragmentManager: FragmentManager)
++        fun show(fragmentManager: FragmentManager, headerRes: Int?, bodyRes: Int?)
+ 
+         companion object {
+             const val FRAGMENT_REQUEST_KEY = "funding_reminder_dialog"
+diff --git a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/FundingReminderContainerFragment.kt b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/FundingReminderContainerFragment.kt
+index b0e308e5dd..b2e1caa44c 100644
+--- a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/FundingReminderContainerFragment.kt
++++ b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/FundingReminderContainerFragment.kt
+@@ -19,23 +19,45 @@ import org.koin.android.ext.android.inject
+ 
+ class FundingReminderContainerFragment : DialogFragment() {
+ 
++    internal companion object {
++        const val FUNDING_DIALOG_HEADER = "header"
++        const val FUNDING_DIALOG_BODY = "body"
++    }
++
+     private val themeProvider: FeatureThemeProvider by inject<FeatureThemeProvider>()
+     private val appNameProvider: AppNameProvider by inject<AppNameProvider>()
+ 
+     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
+         dialog?.requestWindowFeature(Window.FEATURE_NO_TITLE)
+ 
++        val providedHeader: Int? = arguments?.getInt(FUNDING_DIALOG_HEADER)
++        val providedBody: Int? = arguments?.getInt(FUNDING_DIALOG_BODY)
++
++        val header: String = if (providedHeader != null) {
++            getString(providedHeader)
++        } else {
++            val appNameForHeader = appNameProvider.appName
++            getString(R.string.funding_reminder_title, appNameForHeader)
++        }
++
++        val body: String = if (providedBody != null) {
++            getString(providedBody)
++        } else {
++            val appNameForBody = if (appNameProvider.appName.lowercase().contains("thunderbird")) {
++                getString(R.string.funding_reminder_thunderbird_for_android)
++            } else {
++                appNameProvider.appName
++            }
++            getString(R.string.funding_reminder_appeal_content, appNameForBody)
++        }
++
+         return ComposeView(requireContext()).apply {
+             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+             setContent {
+                 themeProvider.WithTheme(darkTheme = false) {
+                     FundingReminderDialog(
+-                        appNameHeader = appNameProvider.appName,
+-                        appNameBody = if (appNameProvider.appName.lowercase().contains("thunderbird")) {
+-                            stringResource(R.string.funding_reminder_thunderbird_for_android)
+-                        } else {
+-                            appNameProvider.appName
+-                        },
++                        header = header,
++                        body = body,
+                         onDismissClick = ::dismiss,
+                         onOkClick = ::handlePositiveButton,
+                     )
+diff --git a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/FundingReminderDialog.kt b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/FundingReminderDialog.kt
+index c81d517b7f..94834bb5f8 100644
+--- a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/FundingReminderDialog.kt
++++ b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/FundingReminderDialog.kt
+@@ -32,8 +32,8 @@ import androidx.compose.ui.window.Dialog as MaterialDialog
+ 
+ @Composable
+ fun FundingReminderDialog(
+-    appNameHeader: String,
+-    appNameBody: String,
++    header: String,
++    body: String,
+     onDismissClick: () -> Unit,
+     onOkClick: () -> Unit,
+     modifier: Modifier = Modifier,
+@@ -43,8 +43,8 @@ fun FundingReminderDialog(
+         properties = DialogProperties(),
+     ) {
+         FundingReminderContent(
+-            appNameHeader,
+-            appNameBody,
++            header,
++            body,
+             onDismissClick,
+             onOkClick,
+             modifier,
+@@ -54,8 +54,8 @@ fun FundingReminderDialog(
+ 
+ @Composable
+ private fun FundingReminderContent(
+-    appNameHeader: String,
+-    appNameBody: String,
++    header: String,
++    body: String,
+     onDismissClick: () -> Unit,
+     onOkClick: () -> Unit,
+     modifier: Modifier = Modifier,
+@@ -77,13 +77,13 @@ private fun FundingReminderContent(
+             )
+             Spacer(modifier = Modifier.height(BoltTheme.spacings.triple))
+             TextHeadlineSmall(
+-                text = stringResource(R.string.funding_reminder_title, appNameHeader),
++                text = header,
+                 textAlign = TextAlign.Center,
+                 color = BoltTheme.colors.secondary,
+             )
+             Spacer(modifier = Modifier.height(BoltTheme.spacings.double))
+             TextBodyMedium(
+-                text = stringResource(R.string.funding_reminder_appeal_content, appNameBody),
++                text = body,
+             )
+             Spacer(modifier = Modifier.height(BoltTheme.spacings.triple))
+             Row(
+@@ -114,8 +114,8 @@ private fun FundingReminderContent(
+ private fun FundingReminderContentPreview() {
+     PreviewWithTheme {
+         FundingReminderContent(
+-            appNameHeader = "Thunderbird",
+-            appNameBody = "Thunderbird for Android",
++            header = "Thunderbird",
++            body = "Support Thunderbird! We need your support to make the best email app even better!",
+             onDismissClick = {},
+             onOkClick = {},
+         )
+diff --git a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FragmentLifecycleObserver.kt b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FragmentLifecycleObserver.kt
+index 21beb9a64d..4b0d04dde1 100644
+--- a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FragmentLifecycleObserver.kt
++++ b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FragmentLifecycleObserver.kt
+@@ -39,7 +39,7 @@ class FragmentLifecycleObserver(
+             override fun onFragmentDetached(fragmentManager: FragmentManager, fragment: Fragment) {
+                 super.onFragmentDetached(fragmentManager, fragment)
+ 
+-                if (fragment.tag == targetFragmentTag) {
++                if (fragment.tag == targetFragmentTag && !fragmentManager.isStateSaved) {
+                     onCallback()
+                 }
+             }
+diff --git a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FundingReminder.kt b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FundingReminder.kt
+index fc12cc02c9..fcb6e8155c 100644
+--- a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FundingReminder.kt
++++ b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FundingReminder.kt
+@@ -1,7 +1,5 @@
+ package net.thunderbird.feature.funding.common.ui.reminder
+ 
+-import android.content.Context
+-import android.content.pm.PackageManager.NameNotFoundException
+ import androidx.appcompat.app.AppCompatActivity
+ import androidx.fragment.app.FragmentManager
+ import kotlin.time.Clock
+@@ -11,6 +9,7 @@ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.launch
+ import net.thunderbird.core.android.common.activity.ActivityProvider
+ import net.thunderbird.feature.funding.api.FundingSettings
++import net.thunderbird.feature.funding.common.R
+ import net.thunderbird.feature.funding.common.api.FUNDING_REMINDER_DELAY_MILLIS
+ import net.thunderbird.feature.funding.common.api.FundingReminderContract
+ import net.thunderbird.feature.funding.common.api.FundingReminderContract.FragmentLifecycleObserver
+@@ -24,19 +23,30 @@ class FundingReminder(
+     private val scope: CoroutineScope,
+ ) : FundingReminderContract.Reminder {
+ 
++    private companion object {
++        const val REMINDERS_TO_SHOW = 3
++    }
++
+     /**
+      * Decide to display the reminder and do so if necessary
+      * We may choose to refactor this in the future to allow for multiple ongoing campaigns:
+      *      https://github.com/thunderbird/thunderbird-android/issues/11557
+      */
++    @Suppress("MagicNumber")
+     override fun registerReminder(
+         onOpenFunding: () -> Unit,
+     ) {
+         scope.launch {
+             // Wait a bit so settings can be ready to be used.
+-            while (wasReminderShown() && !settings.isReady()) {
++            while (!settings.isReady()) {
+                 delay(250.milliseconds)
+             }
++
++            // If all reminders have already been shown, we don't need to show any again.
++            if (allRemindersShown()) {
++                return@launch
++            }
++
+             val activity = activityProvider.getCurrent() as? AppCompatActivity ?: return@launch
+             // TODO: Let the caller make the decision on which FragmentManager to use.
+             val dialogFragmentManager = activity.supportFragmentManager
+@@ -54,68 +64,52 @@ class FundingReminder(
+                 }
+             }
+ 
+-            // If the reminder reference timestamp is not set, we set it to the first install time.
++            // Set reference to first launch of activity setting up reminder
+             if (settings.getReminderReferenceTimestamp() == 0L) {
+-                resetReminderReferenceTimestamp(activity)
++                resetReminderReferenceTimestamp()
+             }
+ 
+-            // If the reminder has already been shown, we don't need to show it again.
+-            if (wasReminderShown() && wasSecondReminderShown()) {
+-                return@launch
+-            }
+-
+-            when {
+-                shouldShowReminder() -> fragmentObserver.register(observedFragmentManager) {
++            if (shouldShowDonationAppeal(1) || shouldShowDonationAppeal(2)) {
++                fragmentObserver.register(observedFragmentManager) {
+                     showFundingReminderDialog(dialogFragmentManager)
+                 }
+-
+-                shouldShowSecondReminder() -> fragmentObserver.register(observedFragmentManager) {
+-                    // TODO make this point to the new dialog: #11526
+-                    showSecondFundingReminderDialog(dialogFragmentManager)
++            } else if (shouldShowDonationAppeal(3)) {
++                fragmentObserver.register(observedFragmentManager) {
++                    showFundingReminderDialog(
++                        dialogFragmentManager,
++                        R.string.funding_reminder_eoy_title,
++                        R.string.funding_reminder_eoy_content,
++                    )
+                 }
+             }
+         }
+     }
+ 
+-    private fun wasReminderShown(): Boolean {
+-        return settings.getReminderShownTimestamp() != 0L || settings.getReminderShownCount() > 0
+-    }
+-
+-    private fun wasSecondReminderShown(): Boolean {
++    private fun allRemindersShown(): Boolean {
+         return settings.getReminderShownTimestamp() != 0L &&
+-            settings.getReminderShownCount() >= 2
++            settings.getReminderShownCount() >= REMINDERS_TO_SHOW &&
++            settings.getReminderReferenceTimestamp() != 0L
+     }
+ 
+-    private fun shouldShowReminder(): Boolean {
++    private fun shouldShowDonationAppeal(appealCount: Int): Boolean {
+         val currentTime = clock.now().toEpochMilliseconds()
++        val baseTimestamp =
++            if (appealCount == 1) settings.getReminderReferenceTimestamp() else settings.getReminderShownTimestamp()
+ 
+-        return settings.getReminderShownTimestamp() == 0L &&
+-            settings.getReminderReferenceTimestamp() + FUNDING_REMINDER_DELAY_MILLIS <= currentTime &&
+-            settings.getReminderShownCount() == 0
++        return settings.getReminderShownCount() == appealCount - 1 &&
++            settings.getReminderReferenceTimestamp() != 0L &&
++            baseTimestamp + (FUNDING_REMINDER_DELAY_MILLIS * appealCount) <= currentTime
+     }
+ 
+-    /**
+-     * The second reminder should display after 3 days since the first reminder was shown
+-     * It should only display if the current reminder has already displayed and has not been displayed already
+-     */
+-    private fun shouldShowSecondReminder(): Boolean {
+-        return settings.getReminderShownCount() in 1..<2 &&
+-            settings.getReminderShownTimestamp() != 0L &&
+-            settings.getReminderShownTimestamp() + FUNDING_REMINDER_DELAY_MILLIS < clock.now().toEpochMilliseconds() &&
+-            settings.getReminderReferenceTimestamp() != 0L
+-    }
+-
+-    @Suppress("SwallowedException")
+-    private fun resetReminderReferenceTimestamp(context: Context) {
+-        try {
+-            val installTime = context.packageManager.getPackageInfo(context.packageName, 0).firstInstallTime
+-            settings.setReminderReferenceTimestamp(installTime)
+-        } catch (exception: NameNotFoundException) {
+-            settings.setReminderReferenceTimestamp(clock.now().toEpochMilliseconds())
+-        }
++    private suspend fun resetReminderReferenceTimestamp() {
++        settings.setReminderReferenceTimestamp(clock.now().toEpochMilliseconds())
+     }
+ 
+-    private fun showFundingReminderDialog(fragmentManager: FragmentManager) {
++    private fun showFundingReminderDialog(
++        fragmentManager: FragmentManager,
++        headerRes: Int? = null,
++        bodyRes: Int? = null,
++    ) {
+         // We're about to show the funding reminder dialog. So mark it as being shown. This way, if there's an error,
+         // we err on the side of the dialog not being shown rather than it being shown more than once.
+         scope.launch {
+@@ -124,25 +118,6 @@ class FundingReminder(
+             settings.incrementReminderShownCount()
+         }
+ 
+-        dialog.show(fragmentManager)
+-    }
+-
+-    private fun showSecondFundingReminderDialog(fragmentManager: FragmentManager) {
+-        scope.launch {
+-            val now = clock.now().toEpochMilliseconds()
+-            val hasSeenFundingReminderBeforeCount = settings.getReminderShownCount() == 0 &&
+-                settings.getReminderShownTimestamp() != 0L
+-
+-            settings.setReminderShownTimestamp(now)
+-
+-            // Users who saw the first popup before the counter was added will need to increment this
+-            // twice as to not potentially see a third one until we release another.
+-            if (hasSeenFundingReminderBeforeCount) {
+-                settings.setReminderShownCount(2)
+-            } else {
+-                settings.incrementReminderShownCount()
+-            }
+-        }
+-        dialog.show(fragmentManager)
++        dialog.show(fragmentManager, headerRes, bodyRes)
+     }
+ }
+diff --git a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FundingReminderDialog.kt b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FundingReminderDialog.kt
+index 74b6b122a0..dc26bd1790 100644
+--- a/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FundingReminderDialog.kt
++++ b/feature/funding/common/src/main/kotlin/net/thunderbird/feature/funding/common/ui/reminder/FundingReminderDialog.kt
+@@ -1,12 +1,21 @@
+ package net.thunderbird.feature.funding.common.ui.reminder
+ 
++import android.os.Bundle
+ import androidx.fragment.app.FragmentManager
+ import net.thunderbird.feature.funding.common.api.FundingReminderContract
+ import net.thunderbird.feature.funding.common.ui.FundingReminderContainerFragment
++import net.thunderbird.feature.funding.common.ui.FundingReminderContainerFragment.Companion.FUNDING_DIALOG_BODY
++import net.thunderbird.feature.funding.common.ui.FundingReminderContainerFragment.Companion.FUNDING_DIALOG_HEADER
+ 
+ class FundingReminderDialog : FundingReminderContract.Dialog {
+-    override fun show(fragmentManager: FragmentManager) {
++    override fun show(fragmentManager: FragmentManager, headerRes: Int?, bodyRes: Int?) {
+         val dialogFragment = FundingReminderContainerFragment()
++        if (headerRes != null && bodyRes != null) {
++            val bundle = Bundle()
++            bundle.putInt(FUNDING_DIALOG_HEADER, headerRes)
++            bundle.putInt(FUNDING_DIALOG_BODY, bodyRes)
++            dialogFragment.arguments = bundle
++        }
+         dialogFragment.show(fragmentManager, null)
+     }
+ }
+diff --git a/legacy/core/src/main/java/com/fsck/k9/K9.kt b/legacy/core/src/main/java/com/fsck/k9/K9.kt
+index 50c55a3298..b7103c8cc3 100644
+--- a/legacy/core/src/main/java/com/fsck/k9/K9.kt
++++ b/legacy/core/src/main/java/com/fsck/k9/K9.kt
+@@ -4,9 +4,7 @@ import android.content.Context
+ import android.content.SharedPreferences
+ import app.k9mail.feature.telemetry.api.TelemetryManager
+ import com.fsck.k9.K9.DATABASE_VERSION_CACHE
+-import com.fsck.k9.K9.areDatabasesUpToDate
+ import com.fsck.k9.K9.checkCachedDatabaseVersion
+-import com.fsck.k9.K9.setDatabasesUpToDate
+ import com.fsck.k9.mail.K9MailLib
+ import com.fsck.k9.mailstore.LocalStore
+ import com.fsck.k9.preferences.DefaultGeneralSettingsManager
+@@ -130,12 +128,6 @@ object K9 : KoinComponent {
+     //  their own settings.
+     var isTelemetryEnabled = false
+ 
+-    // TODO: These are feature-specific settings that don't need to be available to apps that don't include the
+-    //  feature.
+-    var fundingReminderReferenceTimestamp: Long = 0
+-    var fundingReminderShownTimestamp: Long = 0
+-    var fundingActivityCounterInMillis: Long = 0
+-
+     @Synchronized
+     @JvmStatic
+     fun isSortAscending(sortType: SortType): Boolean {
+@@ -180,10 +172,6 @@ object K9 : KoinComponent {
+         if (telemetryManager.isTelemetryFeatureIncluded()) {
+             isTelemetryEnabled = storage.getBoolean("enableTelemetry", true)
+         }
+-
+-        fundingReminderReferenceTimestamp = storage.getLong("fundingReminderReferenceTimestamp", 0)
+-        fundingReminderShownTimestamp = storage.getLong("fundingReminderShownTimestamp", 0)
+-        fundingActivityCounterInMillis = storage.getLong("fundingActivityCounterInMillis", 0)
+     }
+ 
+     @Suppress("LongMethod")
+@@ -198,10 +186,6 @@ object K9 : KoinComponent {
+             editor.putBoolean("enableTelemetry", isTelemetryEnabled)
+         }
+ 
+-        editor.putLong("fundingReminderReferenceTimestamp", fundingReminderReferenceTimestamp)
+-        editor.putLong("fundingReminderShownTimestamp", fundingReminderShownTimestamp)
+-        editor.putLong("fundingActivityCounterInMillis", fundingActivityCounterInMillis)
+-
+         fontSizes.save(editor)
+     }
+ 
+diff --git a/legacy/storage/src/main/java/com/fsck/k9/preferences/K9StoragePersister.java b/legacy/storage/src/main/java/com/fsck/k9/preferences/K9StoragePersister.java
+index 209e5b364a..2d5691d775 100644
+--- a/legacy/storage/src/main/java/com/fsck/k9/preferences/K9StoragePersister.java
++++ b/legacy/storage/src/main/java/com/fsck/k9/preferences/K9StoragePersister.java
+@@ -24,7 +24,7 @@ import net.thunderbird.core.preference.storage.StorageUpdater;
+ 
+ public class K9StoragePersister implements StoragePersister {
+     private static final String TAG = "K9StoragePersister";
+-    private static final int DB_VERSION = 31;
++    private static final int DB_VERSION = 32;
+     private static final String DB_NAME = "preferences_storage";
+ 
+     private final Context context;
+diff --git a/legacy/storage/src/main/java/com/fsck/k9/preferences/migration/StorageMigrationTo32.kt b/legacy/storage/src/main/java/com/fsck/k9/preferences/migration/StorageMigrationTo32.kt
+new file mode 100644
+index 0000000000..23e6419afc
+--- /dev/null
++++ b/legacy/storage/src/main/java/com/fsck/k9/preferences/migration/StorageMigrationTo32.kt
+@@ -0,0 +1,23 @@
++package com.fsck.k9.preferences.migration
++
++import android.database.sqlite.SQLiteDatabase
++
++class StorageMigrationTo32(
++    private val db: SQLiteDatabase,
++    private val migrationsHelper: StorageMigrationHelper,
++) {
++
++    private val fundingKeys = listOf(
++        "fundingReminderReferenceTimestamp",
++        "fundingReminderShownTimestamp",
++        "fundingActivityCounterInMillis",
++    )
++
++    fun migrateK9FundingRemoval() {
++        fundingKeys.forEach { removeKey(it) }
++    }
++
++    private fun removeKey(key: String) {
++        migrationsHelper.writeValue(db, key, null)
++    }
++}
+diff --git a/legacy/storage/src/main/java/com/fsck/k9/preferences/migration/StorageMigrations.kt b/legacy/storage/src/main/java/com/fsck/k9/preferences/migration/StorageMigrations.kt
+index 44cf667952..680ebc13e1 100644
+--- a/legacy/storage/src/main/java/com/fsck/k9/preferences/migration/StorageMigrations.kt
++++ b/legacy/storage/src/main/java/com/fsck/k9/preferences/migration/StorageMigrations.kt
+@@ -38,5 +38,6 @@ internal object StorageMigrations {
+         if (oldVersion < 29) StorageMigrationTo29(db, migrationsHelper).renameAutoSelectFolderPreference()
+         if (oldVersion < 30) StorageMigrationTo30(db, migrationsHelper).migrateAnimationSetting()
+         if (oldVersion < 31) StorageMigrationTo31(db, migrationsHelper).migrateMessageFormatAuto()
++        if (oldVersion < 32) StorageMigrationTo32(db, migrationsHelper).migrateK9FundingRemoval()
+     }
+ }
